@@ -307,7 +307,7 @@ Rust 版既定動作（`record --bin`）で意図的に更新している。こ�
   - `--ai` / `-C` + `--budget` のクリップボードに `(fitted to --budget …)` 注記を
     残す（v1.2.21〜v1.2.22 は除去していた。stdout と同一内容に戻した）。
 
-### 26. 全体監査で見つかった不具合の修正（v1.2.23 以降・未リリース）
+### 26. 全体監査で見つかった不具合の修正（v1.2.24）
 - 対象ケース: なし（golden の既存ケースは不変。`run.py live` は全件一致。
   回帰テスト `dirlens-cli/tests/cli_regressions.rs` の
   `follow_symlinks_cycle_terminates_in_every_mode` /

@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "dirlens"
-version = "1.2.23"
+version = "1.2.24"
 dependencies = [
  "clap",
  "clap_complete",
@@ -478,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "dirlens-core"
-version = "1.2.23"
+version = "1.2.24"
 dependencies = [
  "indexmap",
  "oxc_allocator",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "dirlens-wasm"
-version = "1.2.23"
+version = "1.2.24"
 dependencies = [
  "dirlens-core",
  "serde",
