@@ -68,10 +68,16 @@ pub fn is_ignored(name: &str, rel_path: &str, is_dir: bool, patterns: &[String])
 /// 一括投入し、無視された rel パス（"/" 区切り）の集合を作る。無視された
 /// ディレクトリには降りない（その配下が問い合わせられることはないため）。
 /// git が使えない・非 work tree・途中で失敗した場合は None（Tier3 へ縮退）。
+///
+/// `include_hidden` が false（-a 無し）なら隠しエントリは表示も解析もされないため
+/// 問い合わせない。`.git/` の中身は git の無視判定の対象外（check-ignore は何も
+/// 返さない）なので常に降りない（大きなリポジトリでは .git/objects だけで
+/// 数万エントリになり、全件を git へ流すのは無駄）。
 pub fn build_git_ignored_set<F: FsProvider>(
     sess: &Session<F>,
     git: &dyn crate::provider::GitProvider,
     root: &Path,
+    include_hidden: bool,
 ) -> Option<std::collections::HashSet<String>> {
     let mut ignored: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut level_dirs: Vec<std::path::PathBuf> = vec![root.to_path_buf()];
@@ -81,6 +87,9 @@ pub fn build_git_ignored_set<F: FsProvider>(
         for d in &level_dirs {
             if let Ok(entries) = sess.fs.scan_dir(d) {
                 for e in entries {
+                    if !include_hidden && e.name.starts_with('.') {
+                        continue;
+                    }
                     rels.push(relpath_slash(&e.path, root));
                     children.push(e);
                 }
@@ -93,7 +102,11 @@ pub fn build_git_ignored_set<F: FsProvider>(
         ignored.extend(resp);
         level_dirs = children
             .into_iter()
-            .filter(|e| e.is_dir_nofollow && !ignored.contains(&relpath_slash(&e.path, root)))
+            .filter(|e| {
+                e.is_dir_nofollow
+                    && e.name != ".git"
+                    && !ignored.contains(&relpath_slash(&e.path, root))
+            })
             .map(|e| e.path)
             .collect();
     }

@@ -1,8 +1,8 @@
 //! ファイル単位レポート系の出力モード
 //! （--stdin / --focus / --pack / --mermaid / --dot / --csv / --api-diff）。
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -20,6 +20,10 @@ use crate::pyc::decode_utf8_ignore;
 use crate::session::Session;
 
 /// フィルタ適用済みの全ファイル Entry を rel path つきで収集する。
+///
+/// -l（follow_syms）では filter_entries が symlink 先ディレクトリも dirs に含めるため、
+/// テキストレンダラ（render_node）と同じ「祖先の実パス集合」で循環リンクを検出して
+/// 打ち切る（`up -> ..` のようなリンクで無限再帰・ハングしないように）。
 pub fn collect_entries<F: FsProvider>(
     sess: &Session<F>,
     path: &Path,
@@ -27,6 +31,20 @@ pub fn collect_entries<F: FsProvider>(
     active_pats: &Arc<Vec<String>>,
     out: &mut Vec<(String, Entry)>,
 ) {
+    collect_entries_inner(sess, path, cfg, active_pats, out, None);
+}
+
+fn collect_entries_inner<F: FsProvider>(
+    sess: &Session<F>,
+    path: &Path,
+    cfg: &Cfg,
+    active_pats: &Arc<Vec<String>>,
+    out: &mut Vec<(String, Entry)>,
+    seen: Option<&HashSet<PathBuf>>,
+) {
+    let Some(seen_owned) = crate::filter::enter_dir(sess, path, cfg, seen) else {
+        return;
+    };
     let cur_pats = extend_pats(sess, active_pats, path, cfg);
     let Some((dirs, files)) = filter_entries(sess, path, cfg, &cur_pats) else {
         return;
@@ -35,7 +53,7 @@ pub fn collect_entries<F: FsProvider>(
         out.push((relpath_slash(&f.path, &cfg.root), f));
     }
     for d in dirs {
-        collect_entries(sess, &d.path, cfg, &cur_pats, out);
+        collect_entries_inner(sess, &d.path, cfg, &cur_pats, out, seen_owned.as_ref());
     }
 }
 
@@ -597,7 +615,7 @@ pub fn render_pack<F: FsProvider>(sess: &Session<F>, cfg: &Cfg, files: &[String]
         let fence = fence_for(&text);
         sections.push_str(&format!(
             "## {} ({}, {})\n\n{}{}\n{}{}\n\n",
-            rel,
+            sanitize_ctrl(&rel),
             fmt_size(sz, false),
             fmt_tokens(tokens),
             fence,
@@ -606,11 +624,13 @@ pub fn render_pack<F: FsProvider>(sess: &Session<F>, cfg: &Cfg, files: &[String]
             fence
         ));
         if truncated {
-            sections.push_str(tr(
-                lang,
-                "(truncated to 5MB)\n\n",
-                "(5MB で打ち切り)\n\n",
-            ));
+            // 読み込み上限はメモリ量に応じて 5MB から引き上げられる
+            // （DIRLENS_MAX_FILE_BYTES でも変わる）ため、実際の上限を表示する
+            let limit = crate::fmt::fmt_mb(cfg.text_read_limit);
+            sections.push_str(&match lang {
+                Lang::Ja => format!("({} で打ち切り)\n\n", limit),
+                Lang::En => format!("(truncated to {})\n\n", limit),
+            });
         }
     }
 
@@ -653,7 +673,7 @@ pub fn render_mermaid(cfg: &Cfg) -> String {
         out.push_str(&format!(
             "    n{}[\"{}\"]\n",
             i,
-            p.replace('"', "&quot;")
+            sanitize_ctrl(p).replace('"', "&quot;")
         ));
     }
     for (from, tos) in &cfg.imports_map {
@@ -665,14 +685,19 @@ pub fn render_mermaid(cfg: &Cfg) -> String {
     out
 }
 
+/// DOT の二重引用符文字列用エスケープ（`\` は DOT のエスケープ文字なので先に倍化）。
+fn dot_escape(s: &str) -> String {
+    sanitize_ctrl(s).replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 pub fn render_dot(cfg: &Cfg) -> String {
     let mut out = String::from("digraph imports {\n    rankdir=LR;\n    node [shape=box, fontsize=10];\n");
     for (from, tos) in &cfg.imports_map {
         for to in tos {
             out.push_str(&format!(
                 "    \"{}\" -> \"{}\";\n",
-                from.replace('"', "\\\""),
-                to.replace('"', "\\\"")
+                dot_escape(from),
+                dot_escape(to)
             ));
         }
     }
@@ -681,7 +706,10 @@ pub fn render_dot(cfg: &Cfg) -> String {
 }
 
 fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
+    // 端末へ直接出力されうるため、テキスト出力と同じく制御文字（ESC・改行等）は
+    // 無害化する（ファイル名は clone したリポジトリ由来で攻撃者が制御しうる）
+    let s = &sanitize_ctrl(s);
+    if s.contains(',') || s.contains('"') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
@@ -800,27 +828,43 @@ pub fn render_api_diff<F: FsProvider>(
             .collect()
     };
 
-    // (リポジトリルート相対, スキャンルート相対) のペアで扱う
+    // (リポジトリルート相対, スキャンルート相対) のペアで扱う。
+    // 「削除」と報告されたが作業ツリーに（untracked として）まだ存在するファイル
+    // （`git rm --cached` 直後など）は、全シンボル除去ではなく通常の変更として
+    // 旧版と現版を比較する（untracked 側との二重計上もしない）。
+    let deleted_but_present: BTreeSet<String> = deleted
+        .iter()
+        .filter_map(|repo_rel| {
+            let rel = to_scan_relative(repo_rel, &prefix)?;
+            current.contains_key(&rel.to_string()).then(|| repo_rel.clone())
+        })
+        .collect();
     let mut targets: Vec<(String, String)> = changed
         .keys()
+        .chain(deleted_but_present.iter())
         .filter_map(|repo_rel| {
             let rel = to_scan_relative(repo_rel, &prefix)?;
             supported(rel).then(|| (repo_rel.clone(), rel.to_string()))
         })
         .collect();
     targets.sort();
+    targets.dedup();
+    let target_rels: BTreeSet<String> = targets.iter().map(|(_, r)| r.clone()).collect();
     for (repo_rel, rel) in targets {
         let lower_name = rel.rsplit('/').next().unwrap_or(&rel).to_lowercase();
         let (_, ext) = splitext(&lower_name);
+        // 変更ファイルが表示フィルタ（-a 無しの隠しディレクトリ・-I・-e・-G 等）で
+        // 除外されている場合は対象外にする。以前は「現版のシンボル無し」として
+        // 全公開シンボルが除去（破壊的変更）と誤報告されていた。
+        let Some(e) = current.get(&rel) else {
+            continue;
+        };
         let old_text = git.show_file(&cfg.root, ref_, &repo_rel).unwrap_or_default();
         let old_syms = outline_names(public_outline(&old_text, &ext, cfg.enhanced_analysis));
-        let new_syms = match current.get(&rel) {
-            Some(e) => {
-                let data = sess.fs.read_prefix(&e.path, cfg.text_read_limit).unwrap_or_default();
-                let text = decode_utf8_ignore(&data);
-                outline_names(public_outline(&text, &ext, cfg.enhanced_analysis))
-            }
-            None => BTreeSet::new(),
+        let new_syms = {
+            let data = sess.fs.read_prefix(&e.path, cfg.text_read_limit).unwrap_or_default();
+            let text = decode_utf8_ignore(&data);
+            outline_names(public_outline(&text, &ext, cfg.enhanced_analysis))
         };
         let added: Vec<String> = new_syms.difference(&old_syms).cloned().collect();
         let removed: Vec<String> = old_syms.difference(&new_syms).cloned().collect();
@@ -854,6 +898,9 @@ pub fn render_api_diff<F: FsProvider>(
         }
     }
     for rel in untracked_rels {
+        if target_rels.contains(&rel) {
+            continue;
+        }
         let lower_name = rel.rsplit('/').next().unwrap_or(&rel).to_lowercase();
         let (_, ext) = splitext(&lower_name);
         let Some(e) = current.get(&rel) else { continue };
@@ -871,6 +918,9 @@ pub fn render_api_diff<F: FsProvider>(
     }
     // ref 以降に削除されたファイル: 全公開シンボルが除去扱い
     for repo_rel in &deleted {
+        if deleted_but_present.contains(repo_rel) {
+            continue;
+        }
         let Some(rel) = to_scan_relative(repo_rel, &prefix) else {
             continue;
         };

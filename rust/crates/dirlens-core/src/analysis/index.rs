@@ -131,6 +131,7 @@ fn resolve_relative_path(
     base_dir: &str,
     target: &str,
     project_files: &BTreeSet<String>,
+    ts_esm: bool,
 ) -> Option<String> {
     let candidate = normpath(&pjoin(base_dir, target)).replace('\\', "/");
     for suffix in [
@@ -140,6 +141,27 @@ fn resolve_relative_path(
         let cand = format!("{}{}", candidate, suffix);
         if project_files.contains(&cand) {
             return Some(cand);
+        }
+    }
+    // 改善: TypeScript の ESM（moduleResolution node16/nodenext/bundler）では
+    // `./foo.js` と書いて `foo.ts` を指すのが標準の書き方。実在しない .js/.jsx/
+    // .mjs/.cjs 指定を TS 側の拡張子に読み替える（互換モードでは従来どおり）。
+    if ts_esm {
+        const MAP: [(&str, &[&str]); 4] = [
+            (".js", &[".ts", ".tsx"]),
+            (".jsx", &[".tsx"]),
+            (".mjs", &[".mts"]),
+            (".cjs", &[".cts"]),
+        ];
+        for (from, tos) in MAP {
+            if let Some(stem) = candidate.strip_suffix(from) {
+                for to in tos {
+                    let cand = format!("{}{}", stem, to);
+                    if project_files.contains(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
         }
     }
     None
@@ -575,7 +597,7 @@ fn resolve_js_manifest(spec: &str, st: &WalkState) -> Option<String> {
         for (key, target) in &st.pkg_imports {
             if let Some(mid) = star_match(key, spec) {
                 let cand = target.replace('*', &mid);
-                if let Some(r) = resolve_relative_path("", &cand, &st.all_relpaths) {
+                if let Some(r) = resolve_relative_path("", &cand, &st.all_relpaths, true) {
                     return Some(r);
                 }
             }
@@ -587,7 +609,7 @@ fn resolve_js_manifest(spec: &str, st: &WalkState) -> Option<String> {
             for t in targets {
                 let cand = t.replace('*', &mid);
                 let full = normpath(&pjoin(&st.ts_base_url, &cand));
-                if let Some(r) = resolve_relative_path("", &full, &st.all_relpaths) {
+                if let Some(r) = resolve_relative_path("", &full, &st.all_relpaths, true) {
                     return Some(r);
                 }
             }
@@ -595,7 +617,7 @@ fn resolve_js_manifest(spec: &str, st: &WalkState) -> Option<String> {
     }
     if !st.ts_base_url.is_empty() {
         let full = normpath(&pjoin(&st.ts_base_url, spec));
-        if let Some(r) = resolve_relative_path("", &full, &st.all_relpaths) {
+        if let Some(r) = resolve_relative_path("", &full, &st.all_relpaths, true) {
             return Some(r);
         }
     }
@@ -929,7 +951,7 @@ pub fn build_project_index<F: FsProvider + Sync>(
                 RawImports::Js(specs) => {
                     for spec in specs {
                         if spec.starts_with('.') || spec.starts_with('/') {
-                            match resolve_relative_path(&base_dir, &spec, &st.all_relpaths) {
+                            match resolve_relative_path(&base_dir, &spec, &st.all_relpaths, cfg.enhanced_analysis) {
                                 Some(r) if r != *relpath => {
                                     local_targets.insert(r);
                                 }
@@ -1352,8 +1374,24 @@ fn walk<F: FsProvider>(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_rs_module_map, detect_cycles, rs_crate_of, rs_mod_key};
+    use super::{build_rs_module_map, detect_cycles, resolve_relative_path, rs_crate_of, rs_mod_key};
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn ts_esm_js_specifier_maps_to_ts_source() {
+        let files: BTreeSet<String> = ["src/b.ts", "src/c.mts", "src/v.tsx", "src/real.js"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let r = |spec: &str, esm: bool| resolve_relative_path("src", spec, &files, esm);
+        assert_eq!(r("./b.js", true).as_deref(), Some("src/b.ts"));
+        assert_eq!(r("./c.mjs", true).as_deref(), Some("src/c.mts"));
+        assert_eq!(r("./v.jsx", true).as_deref(), Some("src/v.tsx"));
+        // 実在する .js はそのまま優先
+        assert_eq!(r("./real.js", true).as_deref(), Some("src/real.js"));
+        // 互換モード（esm=false）は従来どおり未解決
+        assert_eq!(r("./b.js", false), None);
+    }
 
     #[test]
     fn crate_of_nested_cargo() {

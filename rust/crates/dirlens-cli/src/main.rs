@@ -462,6 +462,14 @@ fn main() {
         }
     }
 
+    // --preset で差し込まれた --lang は detect_lang（argv の先読み）からは見えないため、
+    // 再パース後の値をここで反映する（compat モードは常に ja 固定）
+    if std::env::var("DIRLENS_COMPAT").as_deref() != Ok("python") {
+        if let Some(l) = m.get_one::<String>("lang").and_then(|v| Lang::parse(v)) {
+            lang = l;
+        }
+    }
+
     // 言語の最終解決: --lang > 設定ファイル > DIRLENS_LANG > en
     // （detect_lang は --lang / 環境変数 / compat を反映済み。設定ファイルは
     //   フラグ・環境変数どちらも無い場合のみ効く）

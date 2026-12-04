@@ -21,7 +21,7 @@ use ratatui::widgets::{
 use dirlens_core::analysis::extras::{file_extras, FileExtras};
 use dirlens_core::analysis::gitlog::load_git_log;
 use dirlens_core::filter::{count_entries, filter_entries, sort_entries};
-use dirlens_core::fmt::{fmt_count, fmt_date, fmt_size, fmt_tokens};
+use dirlens_core::fmt::{fmt_count, fmt_date, fmt_size, fmt_tokens, sanitize_ctrl};
 use dirlens_core::gitignore::{extend_pats, relpath_slash};
 use dirlens_core::provider::{Entry, FsProvider};
 use dirlens_core::{prepare, Args, Cfg, Lang, Session};
@@ -199,13 +199,18 @@ pub fn run_tui(mut args: Args) -> Result<(), String> {
     args.git = true;
     let fs = StdFs;
     let mut cfg = prepare(&args, &fs, true).map_err(|r| r.stderr.trim().to_string())?;
+    // CLI / MCP と同じく DIRLENS_* 環境変数（読み込み上限・gitignore 層・AST・
+    // トークン方式・compat）を反映する。以前は TUI だけ素の既定値で動いていた
+    crate::envcfg::apply(&mut cfg);
     cfg.show_git = true;
     let mut sess = Session::new(&fs);
     // gitignore Tier1（-G 時）
     let pats: Arc<Vec<String>> = if cfg.use_gitignore {
         let p = sess.load_gitignore(&cfg.root.clone());
         if let Some(set) =
-            dirlens_core::gitignore::build_git_ignored_set(&sess, &StdGit, &cfg.root.clone())
+            // TUI は実行中に隠しファイル表示（show_all）を切り替えられるため、
+            // 隠しエントリも含めて事前計算する
+            dirlens_core::gitignore::build_git_ignored_set(&sess, &StdGit, &cfg.root.clone(), true)
         {
             sess.git_ignored = Some(set);
         }
@@ -474,12 +479,12 @@ fn draw(
             };
             ListItem::new(Line::from(vec![
                 Span::raw(format!("{}{}", indent, icon)),
-                Span::styled(n.entry.name.clone(), style),
+                Span::styled(sanitize_ctrl(&n.entry.name), style),
                 Span::styled(format!("  {}", size), Style::default().fg(Color::DarkGray)),
             ]))
         })
         .collect();
-    let title = format!(" 🌳 {} ", app.cfg.root_label);
+    let title = format!(" 🌳 {} ", sanitize_ctrl(&app.cfg.root_label));
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(title))
         .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD));
@@ -489,7 +494,9 @@ fn draw(
     let mut lines: Vec<Line> = Vec::new();
     if let Some(&idx) = app.visible.get(app.selected).copied().as_ref() {
         let is_dir = app.nodes[idx].entry.is_dir_nofollow;
-        let name = app.nodes[idx].entry.name.clone();
+        // ファイル名・コミット件名・TODO 本文は clone したリポジトリ由来で
+        // 攻撃者が制御しうる。端末へ生の ESC 等を流さないよう無害化する
+        let name = sanitize_ctrl(&app.nodes[idx].entry.name);
         let path = app.nodes[idx].entry.path.clone();
         lines.push(Line::from(Span::styled(
             name,
@@ -535,7 +542,7 @@ fn draw(
                     let (dsz, derr) = app.sess.dir_size(&d.path);
                     lines.push(Line::from(vec![
                         Span::styled(
-                            format!(" {}/", d.name),
+                            format!(" {}/", sanitize_ctrl(&d.name)),
                             Style::default().fg(Color::Cyan),
                         ),
                         Span::styled(
@@ -554,7 +561,7 @@ fn draw(
                         .unwrap_or(0);
                     lines.push(Line::from(vec![
                         Span::styled(
-                            format!(" {}", fl.name),
+                            format!(" {}", sanitize_ctrl(&fl.name)),
                             Style::default().fg(Color::Green),
                         ),
                         Span::styled(
@@ -596,7 +603,11 @@ fn draw(
                 )));
             }
             if let Some(g) = &ex.git {
-                lines.push(Line::from(format!("git: \"{}\" ({})", g.subject, g.date)));
+                lines.push(Line::from(format!(
+                    "git: \"{}\" ({})",
+                    sanitize_ctrl(&g.subject),
+                    sanitize_ctrl(&g.date)
+                )));
             }
             // アウトライン・TODO は打ち切らず全件出す（あふれた分はスクロールで見る）。
             // 極端なファイルでの描画コストだけ CAP で抑える。
@@ -616,7 +627,10 @@ fn draw(
                             .unwrap_or_default();
                         lines.push(Line::from(format!(
                             " {} {} {}{}",
-                            vis, it.kind, it.name, span
+                            vis,
+                            it.kind,
+                            sanitize_ctrl(&it.name),
+                            span
                         )));
                     }
                     if items.len() > CAP {
@@ -631,7 +645,7 @@ fn draw(
                     Style::default().fg(Color::Red),
                 )));
                 for (ln, kind, text) in ex.todos.iter().take(CAP) {
-                    lines.push(Line::from(format!(" {}: [{}] {}", ln, kind, text)));
+                    lines.push(Line::from(format!(" {}: [{}] {}", ln, kind, sanitize_ctrl(text))));
                 }
                 if ex.todos.len() > CAP {
                     lines.push(Line::from(format!("  … +{}", ex.todos.len() - CAP)));

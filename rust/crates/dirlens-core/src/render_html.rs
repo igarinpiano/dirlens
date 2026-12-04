@@ -5,7 +5,8 @@
 //! `DIRLENS_COMPAT=python`（suppress_notes）では旧 Python 版とバイト一致の
 //! レガシーテンプレートに切り替える（ゴールデン検証用）。
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::analysis::extras::file_extras;
@@ -217,7 +218,20 @@ fn node_rich<F: FsProvider>(
     cfg: &Cfg,
     cur_pats: &Arc<Vec<String>>,
     stats: &mut HtmlStats,
+    seen: Option<&HashSet<PathBuf>>,
 ) -> String {
+    // -l の循環 symlink はテキストの "[cyclic link]" と同じく中身を辿らない
+    let Some(seen_owned) = crate::filter::enter_dir(sess, path, cfg, seen) else {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        return format!(
+            "<div class=\"item dir-leaf\">📁 {}/ <span class=\"sz\">{}</span></div>\n",
+            html_escape(&name),
+            html_escape(cfg.lang.t().cyclic_link)
+        );
+    };
     let pats = extend_pats(sess, cur_pats, path, cfg);
     let filtered = filter_entries(sess, path, cfg, &pats);
     let denied = filtered.is_none();
@@ -253,11 +267,19 @@ fn node_rich<F: FsProvider>(
 
     let mut ch = String::new();
     for entry in combined {
-        if entry.is_dir_nofollow {
+        if crate::render_json::follows_as_dir(cfg, &entry) {
             let within = cfg.max_depth.map(|md| depth < md).unwrap_or(true);
             if within {
                 stats.dirs += 1;
-                ch.push_str(&node_rich(sess, &entry.path, depth + 1, cfg, &pats, stats));
+                ch.push_str(&node_rich(
+                    sess,
+                    &entry.path,
+                    depth + 1,
+                    cfg,
+                    &pats,
+                    stats,
+                    seen_owned.as_ref(),
+                ));
             } else {
                 stats.dirs += 1;
                 let (e_sz, e_err) = sess.dir_size(&entry.path);
@@ -434,7 +456,7 @@ fn generate_rich<F: FsProvider>(
         largest: Vec::new(),
         root_size,
     };
-    let tree = node_rich(sess, &cfg.root, 0, cfg, active_pats, &mut stats);
+    let tree = node_rich(sess, &cfg.root, 0, cfg, active_pats, &mut stats, None);
 
     stats.largest.sort_by(|a, b| b.1.cmp(&a.1));
     stats.largest.truncate(10);

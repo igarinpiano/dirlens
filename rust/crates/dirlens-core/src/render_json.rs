@@ -1,7 +1,8 @@
 //! JSON レンダラ。dirlens.py の build_json_tree / project_summary の等価移植。
 //! 出力は json.dumps(..., ensure_ascii=False, indent=2) と同一（キー順は挿入順）。
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -10,7 +11,7 @@ use crate::analysis::extras::{file_extras, reading_order_candidates};
 use crate::cfg::Cfg;
 use crate::filter::{filter_entries, has_content, sort_entries};
 use crate::fmt::{fmt_size, splitext};
-use crate::gitignore::{extend_pats, relpath, relpath_slash};
+use crate::gitignore::{extend_pats, relpath_slash};
 use crate::provider::{Entry, FsProvider};
 use crate::session::Session;
 
@@ -25,6 +26,15 @@ pub struct JsonStats {
     pub long_funcs: Vec<(u32, String)>,
 }
 
+/// -l（follow_syms）で symlink 先ディレクトリをディレクトリとして辿るか。
+/// テキストレンダラと同じ規則。dirlens.py は JSON / HTML ではこれを辿らず
+/// 「ファイル」扱いで出力していた（item_count の dirs とも食い違う）ため、
+/// 互換モード（suppress_notes）だけは旧挙動を保つ（DELTAS §26）。
+pub(crate) fn follows_as_dir(cfg: &Cfg, entry: &Entry) -> bool {
+    entry.is_dir_nofollow
+        || (cfg.follow_syms && !cfg.suppress_notes && entry.is_symlink && entry.is_dir_follow)
+}
+
 fn build_json_tree<F: FsProvider>(
     sess: &Session<F>,
     path: &Path,
@@ -32,7 +42,47 @@ fn build_json_tree<F: FsProvider>(
     cfg: &Cfg,
     active_pats: &Arc<Vec<String>>,
     stats: &mut JsonStats,
+    seen: Option<&HashSet<PathBuf>>,
 ) -> Value {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    // ディレクトリの path もファイルと同じ "/" 区切りにする（Windows で "src\\lib"
+    // になりファイル側の "src/lib/a.ts" と食い違っていた）。互換モードは
+    // dirlens.py（os.path.relpath）と同じ OS 区切りのまま
+    let path_str = if path == cfg.root.as_path() {
+        ".".to_string()
+    } else if cfg.suppress_notes {
+        crate::gitignore::relpath(path, &cfg.root)
+    } else {
+        relpath_slash(path, &cfg.root)
+    };
+    // symlink 先ディレクトリ（-l）のリンク情報。ファイルの "symlink" と同じ形
+    let link_target = if path != cfg.root.as_path() && cfg.follow_syms && !cfg.suppress_notes {
+        sess.fs
+            .stat(path, false)
+            .filter(|st| st.mode & 0o170000 == 0o120000)
+            .map(|_| sess.fs.read_link(path))
+    } else {
+        None
+    };
+    // 循環 symlink: テキストの "[cyclic link]" に相当。中身は辿らない
+    let Some(seen_owned) = crate::filter::enter_dir(sess, path, cfg, seen) else {
+        let (sz, sz_err) = sess.dir_size(path);
+        let mut obj = Map::new();
+        obj.insert("name".into(), json!(name));
+        obj.insert("type".into(), json!("directory"));
+        obj.insert("size".into(), json!(sz));
+        obj.insert("size_human".into(), json!(fmt_size(sz, sz_err)));
+        obj.insert("path".into(), json!(path_str));
+        obj.insert(
+            "symlink".into(),
+            json!({"target": link_target.flatten(), "broken": false, "cyclic": true}),
+        );
+        obj.insert("children".into(), Value::Array(Vec::new()));
+        return Value::Object(obj);
+    };
     let cur_pats = extend_pats(sess, active_pats, path, cfg);
     let filtered = filter_entries(sess, path, cfg, &cur_pats);
     let denied = filtered.is_none();
@@ -55,8 +105,16 @@ fn build_json_tree<F: FsProvider>(
             dirs.into_iter().chain(files).collect()
         };
         for entry in combined {
-            if entry.is_dir_nofollow {
-                children.push(build_json_tree(sess, &entry.path, depth + 1, cfg, &cur_pats, stats));
+            if follows_as_dir(cfg, &entry) {
+                children.push(build_json_tree(
+                    sess,
+                    &entry.path,
+                    depth + 1,
+                    cfg,
+                    &cur_pats,
+                    stats,
+                    seen_owned.as_ref(),
+                ));
             } else {
                 let f_st = sess.fs.stat(&entry.path, true);
                 let f_sz = f_st.map(|s| s.size).unwrap_or(0);
@@ -237,22 +295,15 @@ fn build_json_tree<F: FsProvider>(
         }
     }
 
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned());
-    let path_str = if path == cfg.root.as_path() {
-        ".".to_string()
-    } else {
-        relpath(path, &cfg.root)
-    };
-
     let mut obj = Map::new();
     obj.insert("name".into(), json!(name));
     obj.insert("type".into(), json!("directory"));
     obj.insert("size".into(), json!(sz));
     obj.insert("size_human".into(), json!(fmt_size(sz, sz_err)));
     obj.insert("path".into(), json!(path_str));
+    if let Some(target) = link_target {
+        obj.insert("symlink".into(), json!({"target": target, "broken": false}));
+    }
     let mut ic = Map::new();
     ic.insert("dirs".into(), json!(n_dirs));
     ic.insert("files".into(), json!(n_files));
@@ -280,7 +331,7 @@ pub fn render_json<F: FsProvider>(
     probe: &crate::check::EnvProbe,
 ) -> String {
     let mut stats = JsonStats::default();
-    let mut tree = build_json_tree(sess, &cfg.root, 0, cfg, active_pats, &mut stats);
+    let mut tree = build_json_tree(sess, &cfg.root, 0, cfg, active_pats, &mut stats, None);
 
     // -L 指定時も project_summary / language_breakdown / longest_functions は
     // プロジェクト全体を反映する（テキストレンダラと同じ全階層スキャン）。

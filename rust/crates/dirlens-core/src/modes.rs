@@ -2,13 +2,13 @@
 //! いずれも通常のフィルタ（-a / -e / -P / -I / -G / --min-size 等）を尊重して
 //! ファイルを収集し、フラットなレポートを出力する。
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::cfg::Cfg;
 use crate::filter::filter_entries;
-use crate::fmt::fmt_size;
+use crate::fmt::{fmt_size, sanitize_ctrl};
 use crate::gitignore::{extend_pats, relpath_slash};
 use crate::i18n::tr;
 use crate::provider::FsProvider;
@@ -17,14 +17,30 @@ use crate::session::Session;
 /// フィルタ適用済みの全ファイル（rel, size）と全ディレクトリ（rel, size）を収集する。
 /// `dirs` が None ならディレクトリサイズ（du 相当の全サブツリー走査）を計算しない
 /// （--dupes / --compare はファイル単位の情報しか使わない）。
+/// -l では循環 symlink を祖先の実パス集合で打ち切る（collect_entries と同じ規則）。
 pub fn collect_files<F: FsProvider>(
     sess: &Session<F>,
     path: &Path,
     cfg: &Cfg,
     active_pats: &Arc<Vec<String>>,
     files: &mut Vec<(String, u64)>,
-    mut dirs: Option<&mut Vec<(String, u64)>>,
+    dirs: Option<&mut Vec<(String, u64)>>,
 ) {
+    collect_files_inner(sess, path, cfg, active_pats, files, dirs, None);
+}
+
+fn collect_files_inner<F: FsProvider>(
+    sess: &Session<F>,
+    path: &Path,
+    cfg: &Cfg,
+    active_pats: &Arc<Vec<String>>,
+    files: &mut Vec<(String, u64)>,
+    mut dirs: Option<&mut Vec<(String, u64)>>,
+    seen: Option<&HashSet<PathBuf>>,
+) {
+    let Some(seen_owned) = crate::filter::enter_dir(sess, path, cfg, seen) else {
+        return;
+    };
     let cur_pats = extend_pats(sess, active_pats, path, cfg);
     let Some((sub_dirs, sub_files)) = filter_entries(sess, path, cfg, &cur_pats) else {
         return;
@@ -38,7 +54,15 @@ pub fn collect_files<F: FsProvider>(
             let (sz, _) = sess.dir_size(&d.path);
             dirs.push((relpath_slash(&d.path, &cfg.root), sz));
         }
-        collect_files(sess, &d.path, cfg, &cur_pats, files, dirs.as_deref_mut());
+        collect_files_inner(
+            sess,
+            &d.path,
+            cfg,
+            &cur_pats,
+            files,
+            dirs.as_deref_mut(),
+            seen_owned.as_ref(),
+        );
     }
 }
 
@@ -59,14 +83,14 @@ pub fn render_top<F: FsProvider>(
     let mut out = String::new();
     out.push_str(tr(lang, "Largest files:\n", "サイズの大きいファイル:\n"));
     for (rel, sz) in files.iter().take(n) {
-        out.push_str(&format!("  {:>10}  {}\n", fmt_size(*sz, false), rel));
+        out.push_str(&format!("  {:>10}  {}\n", fmt_size(*sz, false), sanitize_ctrl(rel)));
     }
     if files.is_empty() {
         out.push_str(tr(lang, "  (no files)\n", "  (ファイルなし)\n"));
     }
     out.push_str(tr(lang, "\nLargest directories:\n", "\nサイズの大きいディレクトリ:\n"));
     for (rel, sz) in dirs.iter().take(n) {
-        out.push_str(&format!("  {:>10}  {}/\n", fmt_size(*sz, false), rel));
+        out.push_str(&format!("  {:>10}  {}/\n", fmt_size(*sz, false), sanitize_ctrl(rel)));
     }
     if dirs.is_empty() {
         out.push_str(tr(lang, "  (no directories)\n", "  (ディレクトリなし)\n"));
@@ -122,13 +146,23 @@ pub fn render_dupes<F: FsProvider>(
 
     // 同サイズのグループのみハッシュを取る
     let mut groups: Vec<(u64, Vec<String>)> = Vec::new(); // (size, paths)
-    for (sz, paths) in by_size {
+    // 同じ実体（ファイルへの symlink・-l で別経路から到達したファイル）は
+    // ディスクを余分に使っていないので重複として数えない。実パスで1つに寄せる
+    // （rel の辞書順で最初のものを残す）。
+    let mut seen_real: HashSet<PathBuf> = HashSet::new();
+    let mut by_size: Vec<(u64, Vec<String>)> = by_size.into_iter().collect();
+    by_size.sort_by_key(|(sz, _)| *sz);
+    for (sz, mut paths) in by_size {
         if paths.len() < 2 {
             continue;
         }
+        paths.sort();
         let mut by_hash: HashMap<u64, Vec<String>> = HashMap::new();
         for rel in paths {
             let full = cfg.root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if !seen_real.insert(sess.fs.real_path(&full)) {
+                continue;
+            }
             if let Some(data) = sess.fs.read_prefix(&full, usize::MAX) {
                 by_hash.entry(fnv1a64(&data)).or_default().push(rel);
             }
@@ -161,8 +195,9 @@ pub fn render_dupes<F: FsProvider>(
             fmt_size(total_wasted, false)
         )),
         crate::i18n::Lang::En => out.push_str(&format!(
-            "Duplicate files: {} groups ({} wasted)\n\n",
+            "Duplicate files: {} group{} ({} wasted)\n\n",
             groups.len(),
+            if groups.len() == 1 { "" } else { "s" },
             fmt_size(total_wasted, false)
         )),
     }
@@ -170,7 +205,7 @@ pub fn render_dupes<F: FsProvider>(
     for (sz, paths) in groups.iter().take(SHOW) {
         out.push_str(&format!("  {} × {}:\n", fmt_size(*sz, false), paths.len()));
         for p in paths {
-            out.push_str(&format!("    {}\n", p));
+            out.push_str(&format!("    {}\n", sanitize_ctrl(p)));
         }
     }
     if groups.len() > SHOW {
@@ -250,13 +285,13 @@ pub fn render_compare<F: FsProvider>(
     match lang {
         crate::i18n::Lang::Ja => out.push_str(&format!(
             "比較: {} → {}\n\n",
-            root_a.display(),
-            other_root.display()
+            sanitize_ctrl(&root_a.display().to_string()),
+            sanitize_ctrl(&other_root.display().to_string())
         )),
         crate::i18n::Lang::En => out.push_str(&format!(
             "Compare: {} → {}\n\n",
-            root_a.display(),
-            other_root.display()
+            sanitize_ctrl(&root_a.display().to_string()),
+            sanitize_ctrl(&other_root.display().to_string())
         )),
     }
     const CAP: usize = 50;
@@ -266,7 +301,7 @@ pub fn render_compare<F: FsProvider>(
         }
         out.push_str(&format!("{} ({}):\n", title, items.len()));
         for (rel, sz) in items.iter().take(CAP) {
-            out.push_str(&format!("  {:>10}  {}{}\n", fmt_size(*sz, false), rel, suffix));
+            out.push_str(&format!("  {:>10}  {}{}\n", fmt_size(*sz, false), sanitize_ctrl(rel), suffix));
         }
         if items.len() > CAP {
             out.push_str(&format!(
@@ -297,7 +332,7 @@ pub fn render_compare<F: FsProvider>(
         for (rel, sa, sb) in changed.iter().take(CAP) {
             out.push_str(&format!(
                 "  {}  ({} → {})\n",
-                rel,
+                sanitize_ctrl(rel),
                 fmt_size(*sa, false),
                 fmt_size(*sb, false)
             ));

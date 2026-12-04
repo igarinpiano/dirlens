@@ -521,15 +521,18 @@ fn render_node<F: FsProvider>(
             };
 
             // --status / --since のマーク（[M] / [??] / [A] 等）
+            // --status と --since の併用（`--agent --since REF` 等）では、作業ツリーが
+            // クリーンでも ref 以降のコミットで変わったファイルがツリーに残る。
+            // status にエントリが無いファイルは --since の状態文字にフォールバックし、
+            // 「なぜ表示されているのか」が分かるようにする。
             let mut vcs_mark = String::new();
-            if cfg.show_status {
-                if let Some(xy) = cfg.status_map.get(&rel) {
-                    let xy_disp = xy.trim();
-                    vcs_mark = format!(
-                        "{} ",
-                        c(&format!("[{}]", xy_disp), &[BOLD, status_color(xy)], cfg.use_color)
-                    );
-                }
+            let status_xy = if cfg.show_status { cfg.status_map.get(&rel) } else { None };
+            if let Some(xy) = status_xy {
+                let xy_disp = xy.trim();
+                vcs_mark = format!(
+                    "{} ",
+                    c(&format!("[{}]", xy_disp), &[BOLD, status_color(xy)], cfg.use_color)
+                );
             } else if cfg.since.is_some() {
                 if let Some(ch) = cfg.since_status.get(&rel) {
                     let col = match ch {

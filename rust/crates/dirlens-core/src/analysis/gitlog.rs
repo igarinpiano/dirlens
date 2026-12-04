@@ -78,13 +78,68 @@ pub fn parse_git_log(stdout: &str) -> (HashMap<String, GitInfo>, IndexMap<String
             };
         } else if !py_strip(line).is_empty() {
             if let Some(cur) = &current {
-                let fp = py_strip(line).replace('\\', "/");
+                let fp = unquote_git_path(py_strip(line)).replace('\\', "/");
                 file_map.entry(fp.clone()).or_insert_with(|| cur.clone());
                 *change_counts.entry(fp).or_insert(0) += 1;
             }
         }
     }
     (file_map, change_counts)
+}
+
+/// git が C 形式でクォートしたパス（`"a\"b.txt"`・`"\346\227\245.txt"` 等）を
+/// 元のバイト列へ戻す。クォートされていなければそのまま返す。
+/// core.quotePath=false でも `"`・`\`・制御文字を含む名前はクォートされる。
+fn unquote_git_path(s: &str) -> String {
+    let Some(inner) = s.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
+        return s.to_string();
+    };
+    if inner.is_empty() {
+        return s.to_string();
+    }
+    let bytes = inner.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b != b'\\' || i + 1 >= bytes.len() {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let n = bytes[i + 1];
+        let simple = match n {
+            b'a' => Some(0x07),
+            b'b' => Some(0x08),
+            b't' => Some(b'\t'),
+            b'n' => Some(b'\n'),
+            b'v' => Some(0x0b),
+            b'f' => Some(0x0c),
+            b'r' => Some(b'\r'),
+            b'"' => Some(b'"'),
+            b'\\' => Some(b'\\'),
+            _ => None,
+        };
+        if let Some(v) = simple {
+            out.push(v);
+            i += 2;
+            continue;
+        }
+        // 8 進 3 桁（\ooo）
+        if i + 3 < bytes.len() && bytes[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            let v = (bytes[i + 1] - b'0') as u32 * 64
+                + (bytes[i + 2] - b'0') as u32 * 8
+                + (bytes[i + 3] - b'0') as u32;
+            if v <= 0xff {
+                out.push(v as u8);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -117,6 +172,24 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert!(!counts.contains_key("scripts/tool.py"));
         assert_eq!(counts.get("README.md"), Some(&1));
+    }
+
+    #[test]
+    fn quoted_paths_are_unquoted() {
+        // core.quotePath=true のままの非 ASCII（8 進エスケープ）と、
+        // quotePath=false でもクォートされる `"` 入りの名前の両方を復元する
+        let stdout = "\u{1}cccc333\u{2}1 day ago\u{2}an\u{2}jp\u{3}\n\
+                      \"\\346\\227\\245\\346\\234\\254/\\343\\203\\225.txt\"\n\
+                      \"q\\\"uote.txt\"\n\
+                      \"tab\\there.txt\"\n\
+                      日本/生.txt\n";
+        let (map, _) = parse_git_log(stdout);
+        assert!(map.contains_key("日本/フ.txt"), "{:?}", map.keys().collect::<Vec<_>>());
+        assert!(map.contains_key("q\"uote.txt"));
+        assert!(map.contains_key("tab\there.txt"));
+        assert!(map.contains_key("日本/生.txt"));
+        assert_eq!(unquote_git_path("plain.txt"), "plain.txt");
+        assert_eq!(unquote_git_path("\""), "\"");
     }
 
     #[test]

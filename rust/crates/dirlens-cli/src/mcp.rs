@@ -653,7 +653,18 @@ pub fn serve() {
                     .and_then(|p| p.get("arguments"))
                     .and_then(|a| a.as_object())
                     .unwrap_or(&empty);
-                let (text, is_error) = run_tool(name, arguments);
+                // 1 回のツール呼び出しで想定外の panic が起きても、サーバープロセス
+                // ごと落とさずエラー応答に変える（落ちるとホスト側で以後の全ツールが
+                // 使えなくなり、セッションの再起動が必要になる）
+                let (text, is_error) = std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| run_tool(name, arguments)),
+                )
+                .unwrap_or_else(|_| {
+                    (
+                        format!("error: internal error while running '{}' (see server stderr)", name),
+                        true,
+                    )
+                });
                 respond(
                     &mut stdout,
                     id,

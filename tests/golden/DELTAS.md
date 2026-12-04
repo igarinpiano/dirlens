@@ -307,6 +307,54 @@ Rust 版既定動作（`record --bin`）で意図的に更新している。こ�
   - `--ai` / `-C` + `--budget` のクリップボードに `(fitted to --budget …)` 注記を
     残す（v1.2.21〜v1.2.22 は除去していた。stdout と同一内容に戻した）。
 
+### 26. 全体監査で見つかった不具合の修正（v1.2.23 以降・未リリース）
+- 対象ケース: なし（golden の既存ケースは不変。`run.py live` は全件一致。
+  回帰テスト `dirlens-cli/tests/cli_regressions.rs` の
+  `follow_symlinks_cycle_terminates_in_every_mode` /
+  `dupes_ignores_symlink_aliases` / `budget_with_markdown_keeps_root_line`、
+  単体テスト `gitlog::tests::quoted_paths_are_unquoted`、
+  `index::tests::ts_esm_js_specifier_maps_to_ts_source`、
+  `cache::tests::flush_prunes_superseded_versions_of_the_same_file`）
+- 内容（特記の無いものは `DIRLENS_COMPAT=python` でも修正後の挙動。Python 版の
+  ハング・誤表示を再現する意味が無いため）:
+  - `-l` で自己参照シンボリックリンクがあると `--csv` / `--top` / `--dupes` /
+    `--compare` / `--api-diff` が無限に再帰していた。
+    木表示と同じ「祖先の実パス集合」による循環検出をフラットな走査にも入れた。
+  - `-l` の `--json` / `--html`（リッチ版）でリンク先ディレクトリが「ファイル」と
+    して出ていた。ディレクトリとして展開し、JSON には
+    `"symlink": {"target", "broken": false}`、循環時は `"cyclic": true` と空の
+    `children` を付ける。HTML は循環リンクを葉として表示。互換モードでは従来どおり。
+  - JSON のディレクトリ `path` は互換モード以外で常に `/` 区切り（Windows で
+    ファイルは `/`・ディレクトリは `\` と混在していた）。
+  - `-H`: 非 ASCII・空白・引用符を含むファイル名が `git log` で C 形式に
+    クォートされ、コミット情報が付かなかった（`core.quotePath=false` で起動し、
+    残るクォートも解除する）。
+  - `--since REF`: REF が同名のファイルと衝突すると pathspec と解釈されていた
+    （`git diff ... REF --` で区切る）。
+  - `--status` と `--since` 併用時、status に無いファイルは `--since` の状態文字を
+    印として出す（以前は印が無く、なぜ表示されているか分からなかった）。
+  - `--dupes`: 同じ実体を指すシンボリックリンク等を重複として数えない。グループと
+    パスの並びを決定的にし、英語の件数表記を `1 group` / `N groups` にした。
+  - `--api-diff`: フィルタで木から外れたファイルの全シンボルを「削除」と誤報告
+    していた件、`git rm --cached` で索引から外れたが作業ツリーに残るファイルを
+    削除と変更の両方に出していた件、追跡外ファイルの二重計上を修正。
+  - `--budget`: `-m` / `--ai` で先頭の "```" フェンスだけ残してルート行を削って
+    いた件、カラー出力時に ANSI エスケープまでトークンとして数えていた件を修正。
+  - `--pack` の切り詰め注記が実際の読み込み上限に関係なく "5MB" 固定だった。
+  - `--csv` / `--mermaid` / `--dot` / `--top` / `--dupes` / `--compare` / `--pack`
+    の見出し・TUI でもファイル名の制御文字をサニタイズ（7 と同じ扱い）。CSV は
+    `,` / `"` を含むときだけクォートする。DOT のラベルは `\` と `"` をエスケープ。
+  - プリセット内の `--lang` が無視されていた。
+  - TUI が `DIRLENS_*` 環境変数を反映していなかった。
+  - MCP サーバーがツール実行中の panic でプロセスごと落ちていた（エラー応答で返す）。
+  - 永続トークンキャッシュが同一ファイルの古い版のエントリを捨てず、際限なく
+    肥大化していた（書き出し時に今回更新したファイルの旧エントリを削除）。
+  - Tier1 gitignore の事前走査が `.git/` と（`-a` 無しでは表示されない）隠し
+    ディレクトリまで降りていた（出力は不変・速度のみ）。
+  - JS/TS の相対 import: TypeScript ESM の書き方 `./foo.js` → `foo.ts`/`foo.tsx`、
+    `.jsx` → `.tsx`、`.mjs` → `.mts`、`.cjs` → `.cts` を、実在する `.js` が無い場合
+    に読み替えて解決する。**互換モードでは従来どおり**（dirlens.py と同じ候補のみ）。
+
 ## 差分に該当しないもの（バイト一致を維持）
 
 - tree 互換フラグ全般・テキスト/JSON/HTML の構造・サマリ行

@@ -35,6 +35,8 @@ npm install -g dirlens
 
 機種別のネイティブバイナリ（macOS arm64/x64・Linux arm64/x64・Linux arm64/x64 musl（Alpine 等）・Linux ppc64・Linux s390x・Windows x64・Windows arm64）が自動で選択されます。Windows でもネイティブな `dirlens.exe` が動作します。
 
+Node.js をバージョンマネージャ（mise・nvm・asdf・fnm など）で入れている場合、`npm install -g` はその時点で有効な Node のバージョンの中にインストールされます。別の Node バージョンに切り替えると `dirlens` が見つからなくなります（mise では `dirlens is not provided by the active node@…` と表示されます）。切り替え後のバージョンで入れ直す（`npm install -g dirlens`、mise ならその後 `mise reshim`）か、Node に依存しない方法（`mise use -g npm:dirlens`・`cargo install dirlens`・下記のリリースバイナリ）で入れてください。なお `-V` は `--missing-tests` で、バージョン表示は `--version` です。
+
 ### バイナリ直接ダウンロード
 
 [GitHub Releases](https://github.com/igarinpiano/dirlens/releases) からお使いのプラットフォームのアーカイブを取得し、PATH の通った場所へ置くだけです。npm パッケージが無い armv7（32bit Linux arm）・i686（32bit x86 Linux/Windows）・riscv64gc 向けにも、ビルドできたターゲットについてはここに生バイナリを置いてあります。これらを npm で配布していないのは、i686 Linux と riscv64 には Node.js の公式ビルドが無く、armv7 と 32bit Windows の公式ビルドも Node 22 LTS を最後に廃止されているためです。

@@ -105,6 +105,29 @@ pub fn filter_entries<F: FsProvider>(
     Some((dirs, files))
 }
 
+/// -l（follow_syms）時の循環 symlink 検出。`path` の実パスが祖先集合 `seen` に
+/// 既にあれば None（＝循環なので降りない）、無ければ自身を加えた新しい祖先集合を
+/// Some(Some(..)) で返す。-l でなければ常に Some(None)（検出不要）。
+/// render_node / collect_deep_stats と同じ規則（祖先のみを見るので、同じ
+/// ディレクトリへ別経路から到達するのは循環とみなさない）。
+pub fn enter_dir<F: FsProvider>(
+    sess: &Session<F>,
+    path: &Path,
+    cfg: &Cfg,
+    seen: Option<&std::collections::HashSet<std::path::PathBuf>>,
+) -> Option<Option<std::collections::HashSet<std::path::PathBuf>>> {
+    if !cfg.follow_syms {
+        return Some(None);
+    }
+    let real = sess.fs.real_path(path);
+    if seen.is_some_and(|s| s.contains(&real)) {
+        return None;
+    }
+    let mut s = seen.cloned().unwrap_or_default();
+    s.insert(real);
+    Some(Some(s))
+}
+
 /// gitignore 判定。Tier1（git check-ignore の事前計算集合）があればそれを、
 /// なければ Tier3（内蔵マッチャ）を使う。
 fn ignored_by_engine<F: FsProvider>(
