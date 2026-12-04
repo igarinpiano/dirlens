@@ -281,7 +281,14 @@ pub fn has_cmd(name: &str) -> bool {
 impl GitProvider for StdGit {
     fn log_output(&self, root: &Path, max_commits: usize) -> Option<String> {
         let mut cmd = Command::new("git");
+        // --name-only のパスは既定（core.quotePath=true）だと非 ASCII 文字が
+        // "\346\227\245.txt" のように 8 進エスケープ付きでクォートされ、
+        // 日本語等のファイル名がツリーのパスと一致せず -H の注釈が消える。
+        // quotePath を切って生の UTF-8 で受け取る（`"` や制御文字を含む名前は
+        // それでもクォートされるため、解析側 parse_git_log で C 形式を復元する）。
         cmd.args([
+            "-c",
+            "core.quotePath=false",
             "-C",
             &root.to_string_lossy(),
             "log",
@@ -345,8 +352,11 @@ impl GitProvider for StdGit {
     }
 
     fn diff_names(&self, root: &Path, ref_: &str) -> Option<String> {
-        // ref はユーザー入力。オプション扱いされないよう "--" は使えない
-        // （diff の ref 位置は "--" の前）ため、先頭 "-" を拒否する。
+        // ref はユーザー入力。オプション扱いされないよう先頭 "-" を拒否する。
+        // ref の後ろに "--" を置き、ref を必ずリビジョンとして解釈させる。
+        // これが無いと、ref として不正だが同名のファイルが存在する値
+        // （例: `--since README.md`）を git がパス指定と解釈し、エラーにならずに
+        // 「そのファイルの未コミット差分」だけを返してしまう。
         if ref_.starts_with('-') {
             return None;
         }
@@ -358,6 +368,7 @@ impl GitProvider for StdGit {
             "--name-status",
             "-z",
             ref_,
+            "--",
         ]);
         let (status, out) = run_with_timeout(cmd, GIT_TIMEOUT, None)?;
         if !status.success() {

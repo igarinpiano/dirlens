@@ -154,3 +154,109 @@ fn token_cache_is_keyed_on_mtime_even_when_size_is_unchanged() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// 時間制限付きで実行する（無限ループの回帰をテストのハングではなく失敗にする）。
+#[cfg(unix)]
+fn dirlens_timeout(cwd: &Path, args: &[&str]) -> (String, String) {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dirlens"))
+        .args(args)
+        .arg("--no-config")
+        .current_dir(cwd)
+        .env("DIRLENS_CACHE", "off")
+        .env("DIRLENS_GITIGNORE", "builtin")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn dirlens");
+    // パイプが詰まらないよう出力は別スレッドで読む
+    let mut so = child.stdout.take().unwrap();
+    let mut se = child.stderr.take().unwrap();
+    let to = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = so.read_to_string(&mut s);
+        s
+    });
+    let te = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = se.read_to_string(&mut s);
+        s
+    });
+    let start = Instant::now();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("dirlens {:?} did not finish within 30s (symlink cycle?)", args);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    (to.join().unwrap(), te.join().unwrap())
+}
+
+/// -l（シンボリックリンク追跡）で自己参照リンクがあっても、フラットな
+/// 走査モード（--csv / --top / --dupes / --json / --html）が終了する。
+/// 以前は循環検出が木表示にしか無く、これらは無限に再帰していた。
+#[cfg(unix)]
+#[test]
+fn follow_symlinks_cycle_terminates_in_every_mode() {
+    let root = temp_dir("cycle");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/a.py"), "def f():\n    pass\n").unwrap();
+    std::os::unix::fs::symlink("..", root.join("sub/loop")).unwrap();
+    for args in [
+        &["-l", "--csv"][..],
+        &["-l", "--top", "5"][..],
+        &["-l", "--dupes"][..],
+        &["-l", "--json"][..],
+        &["-l", "--mermaid"][..],
+    ] {
+        let (out, err) = dirlens_timeout(&root, args);
+        assert!(!out.is_empty(), "{:?}: {}", args, err);
+    }
+    // JSON ではリンク先ディレクトリがディレクトリとして出て、循環は印付きで止まる
+    let (out, err) = dirlens_timeout(&root, &["-l", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
+    let sub = v["children"].as_array().unwrap().iter().find(|c| c["name"] == "sub").unwrap();
+    let lp = sub["children"].as_array().unwrap().iter().find(|c| c["name"] == "loop").unwrap();
+    assert_eq!(lp["type"], "directory", "{}", lp);
+    assert_eq!(lp["symlink"]["cyclic"], true, "{}", lp);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// --dupes: 同じ実体を指すシンボリックリンクは重複として数えない。
+#[cfg(unix)]
+#[test]
+fn dupes_ignores_symlink_aliases() {
+    let root = temp_dir("dupes");
+    std::fs::write(root.join("a.txt"), "same content here\n").unwrap();
+    std::os::unix::fs::symlink("a.txt", root.join("link.txt")).unwrap();
+    let (out, err) = dirlens_timeout(&root, &["-l", "--dupes"]);
+    assert!(!out.contains("link.txt"), "{}{}", out, err);
+    std::fs::write(root.join("b.txt"), "same content here\n").unwrap();
+    let (out, err) = dirlens_timeout(&root, &["-l", "--dupes"]);
+    assert!(out.contains("a.txt") && out.contains("b.txt"), "{}{}", out, err);
+    assert!(out.contains("1 group"), "{}{}", out, err);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// --budget を -m（Markdown）と併用しても、木を削る際にルート行を落とさない。
+#[test]
+fn budget_with_markdown_keeps_root_line() {
+    let root = temp_dir("budget_md");
+    for i in 0..60 {
+        let d = root.join(format!("d{}", i % 6));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(format!("file_with_long_name_{}.txt", i)), "x").unwrap();
+    }
+    let name = root.file_name().unwrap().to_str().unwrap().to_string();
+    let (out, err) = dirlens(&root, &["-m", "--budget", "60", "-n"]);
+    let mut lines = out.lines();
+    assert_eq!(lines.next(), Some("```"), "{}{}", out, err);
+    assert!(lines.next().unwrap_or("").starts_with(&name), "{}{}", out, err);
+    let _ = std::fs::remove_dir_all(&root);
+}

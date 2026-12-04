@@ -35,6 +35,8 @@ npm install -g dirlens
 
 The package automatically selects a native binary for macOS arm64/x64; Linux arm64/x64, musl arm64/x64 (Alpine, etc.), ppc64, and s390x; and Windows x64/arm64. Windows runs a native `dirlens.exe`.
 
+If Node.js comes from a version manager (mise, nvm, asdf, fnm, …), `npm install -g` installs into the Node version that is active at that moment. After switching to another Node version, `dirlens` is no longer found (mise prints `dirlens is not provided by the active node@…`). Reinstall it under the new version (`npm install -g dirlens`, then `mise reshim` for mise), or install it independently of Node: `mise use -g npm:dirlens`, `cargo install dirlens`, or a release binary below. Note that `-V` is `--missing-tests`; the version flag is `--version`.
+
 ### Download a binary
 
 Download the archive for your platform from [GitHub Releases](https://github.com/igarinpiano/dirlens/releases), then put the binary on your `PATH`. Release binaries are also provided, where available, for armv7 (32-bit Linux ARM), i686 (32-bit Linux/Windows), and riscv64gc. These targets are not published to npm: Node.js has no official builds for i686 Linux or riscv64, and dropped its official armv7 and 32-bit Windows builds after Node 22 LTS.

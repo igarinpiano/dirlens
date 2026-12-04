@@ -161,7 +161,7 @@ pub fn execute<F: FsProvider + Sync>(
         let mut tier = "builtin";
         if cfg.gitignore_prefer_git {
             if let Some(set) =
-                crate::gitignore::build_git_ignored_set(sess, git, &cfg.root.clone())
+                crate::gitignore::build_git_ignored_set(sess, git, &cfg.root.clone(), cfg.show_all)
             {
                 sess.git_ignored = Some(set);
                 tier = "git";
@@ -296,8 +296,11 @@ pub fn execute<F: FsProvider + Sync>(
     // 「最低何トークン必要か / 次の階層は何トークンか / 解析注釈込みだと
     //  何トークンか」を数行で答える。--budget の値を決める材料に使う。
     if cfg.estimate {
+        // 端末出力（カラー有効）では ANSI エスケープが混じるが、トークン予算は
+        // 読み手（貼り付け先の AI 等）が受け取る文字だけで測る
         let measure = |s: &str| {
-            crate::analysis::text_metrics::count_tokens(s, s.len(), None, false, cfg.tokens_bpe)
+            let plain = strip_ansi(s);
+            crate::analysis::text_metrics::count_tokens(&plain, plain.len(), None, false, cfg.tokens_bpe)
         };
         let orig_depth = cfg.max_depth;
         let mut rows: Vec<(String, i64)> = Vec::new();
@@ -592,8 +595,11 @@ pub fn execute<F: FsProvider + Sync>(
     // この注記が「ツリーが切り詰められている」ことを伝える唯一の手掛かりになる
     // （貼り付け先の AI が浅いプロジェクトと誤認しないように）。
     if let Some(budget) = cfg.budget {
+        // 端末出力（カラー有効）では ANSI エスケープが混じるが、トークン予算は
+        // 読み手（貼り付け先の AI 等）が受け取る文字だけで測る
         let measure = |s: &str| {
-            crate::analysis::text_metrics::count_tokens(s, s.len(), None, false, cfg.tokens_bpe)
+            let plain = strip_ansi(s);
+            crate::analysis::text_metrics::count_tokens(&plain, plain.len(), None, false, cfg.tokens_bpe)
         };
         let mut used = measure(&text);
         if used > budget {
@@ -657,8 +663,10 @@ pub fn execute<F: FsProvider + Sync>(
             };
             let all_tree: Vec<String> = tree.clone();
             let mut omitted = 0usize;
-            // ルート行（先頭1行）は必ず残す。1行ずつではなく残超過量に応じて間引く
-            while tree.len() > 1 {
+            // ルート行は必ず残す（-m / --ai では先頭が "```" フェンスなので2行目まで）。
+            // 1行ずつではなく残超過量に応じて間引く
+            let keep = if cfg.markdown { 2 } else { 1 }.min(tree.len());
+            while tree.len() > keep {
                 let candidate = format!(
                     "{}\n{}\n{}",
                     tree.join("\n"),
@@ -672,7 +680,7 @@ pub fn execute<F: FsProvider + Sync>(
                 // 平均トークン/行から間引き行数を見積もる（最低1行）
                 let over = (used - budget).max(1) as usize;
                 let per_line = (used as usize / candidate.lines().count().max(1)).max(1);
-                let drop = (over / per_line).clamp(1, tree.len() - 1);
+                let drop = (over / per_line).clamp(1, tree.len() - keep);
                 tree.truncate(tree.len() - drop);
                 omitted += drop;
             }

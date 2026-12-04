@@ -5,7 +5,7 @@
 //! 再実行を省くのが目的で、キーに size / mtime を含むため明示的な無効化は不要。
 //! `--no-cache` / `DIRLENS_CACHE=off` / compat モードでは使われない。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -86,6 +86,39 @@ struct CacheState {
     map: HashMap<String, String>,
     loaded: bool,
     dirty: bool,
+    /// この実行で put したキー（flush 時に同じファイルの古い版のエントリを捨てる）
+    put_keys: HashSet<String>,
+}
+
+/// トークンキャッシュのキー `tok:<rel>:<size>:<mtime_ns>:<方式>:<読み込み上限>` から
+/// 「同じファイル・同じ計数条件」を表すグループ（size / mtime を除いた部分）を返す。
+/// rel 自体に ':' が含まれうるため右から分割する。形式外のキーは None。
+fn cache_group(key: &str) -> Option<String> {
+    let mut it = key.rsplitn(5, ':');
+    let limit = it.next()?;
+    let mode = it.next()?;
+    let _mtime = it.next()?;
+    let _size = it.next()?;
+    let head = it.next()?;
+    head.starts_with("tok:")
+        .then(|| format!("{}\0{}\0{}", head, mode, limit))
+}
+
+/// 今回 put したキーと同じグループに属する、それ以外（＝ファイル変更前の古い
+/// size / mtime の版）のエントリを取り除く。キーに size / mtime を含むため
+/// 古い版は二度とヒットせず、放置するとファイルを編集するたびにキャッシュが
+/// 単調に肥大化していた（上限 MAX_ENTRIES に達すると全消去される崖もあった）。
+fn prune_superseded(map: &mut HashMap<String, String>, put_keys: &HashSet<String>) {
+    if put_keys.is_empty() {
+        return;
+    }
+    let groups: HashSet<String> = put_keys.iter().filter_map(|k| cache_group(k)).collect();
+    if groups.is_empty() {
+        return;
+    }
+    map.retain(|k, _| {
+        put_keys.contains(k) || cache_group(k).is_none_or(|g| !groups.contains(&g))
+    });
 }
 
 impl StdCache {
@@ -102,6 +135,7 @@ impl StdCache {
                 map: HashMap::new(),
                 loaded: false,
                 dirty: false,
+                put_keys: HashSet::new(),
             }),
         }
     }
@@ -121,10 +155,12 @@ impl StdCache {
 
     /// 変更があればディスクへ書き戻す（main の最後に一度呼ぶ）。
     pub fn flush(&self) {
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
         if !st.dirty {
             return;
         }
+        let st = &mut *st;
+        prune_superseded(&mut st.map, &st.put_keys);
         let Some(p) = &self.path else { return };
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -161,6 +197,7 @@ impl CacheProvider for StdCache {
             st.map.clear();
         }
         st.map.insert(key.to_string(), value);
+        st.put_keys.insert(key.to_string());
         st.dirty = true;
     }
 }
@@ -235,6 +272,7 @@ mod tests {
                                 map: HashMap::new(),
                                 loaded: true,
                                 dirty: false,
+                                put_keys: HashSet::new(),
                             }),
                         };
                         c.put(&format!("k{}-{}", t, i), "x".repeat(4096));
@@ -252,6 +290,33 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flush_prunes_superseded_versions_of_the_same_file() {
+        let mut map: HashMap<String, String> = HashMap::new();
+        // 古い版（size/mtime 違い）・別ファイル・別方式（chr）・rel に ':' を含む名前
+        map.insert("tok:src/a.rs:10:100:bpe:5000000".into(), "1,1".into());
+        map.insert("tok:src/a.rs:12:200:bpe:5000000".into(), "2,2".into());
+        map.insert("tok:src/a.rs:10:100:chr:5000000".into(), "3,3".into());
+        map.insert("tok:src/b.rs:10:100:bpe:5000000".into(), "4,4".into());
+        map.insert("tok:x:y.rs:1:1:bpe:5000000".into(), "5,5".into());
+        map.insert("tok:x:y.rs:2:2:bpe:5000000".into(), "6,6".into());
+        map.insert("unrelated".into(), "7".into());
+        let put: HashSet<String> = [
+            "tok:src/a.rs:12:200:bpe:5000000".to_string(),
+            "tok:x:y.rs:2:2:bpe:5000000".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        prune_superseded(&mut map, &put);
+        assert!(!map.contains_key("tok:src/a.rs:10:100:bpe:5000000"));
+        assert!(map.contains_key("tok:src/a.rs:12:200:bpe:5000000"));
+        assert!(map.contains_key("tok:src/a.rs:10:100:chr:5000000"));
+        assert!(map.contains_key("tok:src/b.rs:10:100:bpe:5000000"));
+        assert!(!map.contains_key("tok:x:y.rs:1:1:bpe:5000000"));
+        assert!(map.contains_key("tok:x:y.rs:2:2:bpe:5000000"));
+        assert!(map.contains_key("unrelated"));
     }
 
     #[test]
