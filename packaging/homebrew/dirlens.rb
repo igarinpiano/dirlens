@@ -1,8 +1,8 @@
 class Dirlens < Formula
   desc "Project map for filesystem structure and code intelligence"
   homepage "https://github.com/igarinpiano/dirlens"
-  url "https://github.com/igarinpiano/dirlens/archive/refs/tags/v1.2.23.tar.gz"
-  sha256 "3434792140d30b8dd0e53dc92bd505401b6e9232a0a14282335f59ba2835e158"
+  url "https://github.com/igarinpiano/dirlens/archive/refs/tags/v1.2.24.tar.gz"
+  sha256 "7a3050db9fffc8bdf4f1637f889ddb7bd4acdceb8907e3ffa1c4fd1d47aec8ea"
   license "Apache-2.0"
   head "https://github.com/igarinpiano/dirlens.git", branch: "main"
 
