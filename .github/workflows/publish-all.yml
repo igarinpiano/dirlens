@@ -80,7 +80,9 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: ver
         env:
           # スクリプトインジェクション対策: 入力値はシェルに直接展開せず env 経由で渡す
@@ -107,8 +109,10 @@ jobs:
     permissions:
       contents: write   # gh release create に必要（既定の GITHUB_TOKEN は read-only）
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bin-*
           merge-multiple: true
@@ -148,7 +152,7 @@ jobs:
       pull-requests: write   # pr モードの gh pr create に必要
       actions: write         # pr モードで rust-ci を workflow_dispatch で起動するのに必要
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # publish-all はタグ/過去のブランチから実行されることもあるが、Formula の
           # 更新は常に main の最新状態を土台にする
@@ -262,8 +266,10 @@ jobs:
       contents: read
       id-token: write  # OIDC (npm Trusted Publishing) に必要
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bin-*
           merge-multiple: true
@@ -275,7 +281,7 @@ jobs:
           python3 rust/npm/assemble.py \
             --version "$VERSION" \
             --binaries binaries --out npm-out
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
@@ -303,14 +309,16 @@ jobs:
       contents: read
       id-token: write  # OIDC (crates.io Trusted Publishing) に必要
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
       - name: Authenticate with crates.io (OIDC / Trusted Publishing)
         id: auth
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
       - name: Publish dirlens-core（先に公開する必要がある。dirlens が依存）
         working-directory: rust
         env:
