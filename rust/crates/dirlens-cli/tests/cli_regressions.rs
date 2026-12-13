@@ -260,3 +260,71 @@ fn budget_with_markdown_keeps_root_line() {
     assert!(lines.next().unwrap_or("").starts_with(&name), "{}{}", out, err);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// --since / --status: 未追跡ファイルしか無い新規ディレクトリの中身も対象になる。
+/// 以前は `git status --porcelain` が既定で "?? newdir/" の 1 行に集約するため、
+/// 新規ディレクトリのファイルが --since のツリーから丸ごと消え、--status の
+/// マーク（[??]）も付かなかった。
+#[test]
+fn since_and_status_include_files_in_untracked_directories() {
+    let root = temp_dir("untracked_dir");
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    if !git(&["init", "-q"]) {
+        eprintln!("git unavailable; skipping");
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    std::fs::write(root.join("tracked.txt"), "x\n").unwrap();
+    assert!(git(&["add", "tracked.txt"]));
+    assert!(git(&["commit", "-q", "-m", "init"]));
+    std::fs::create_dir_all(root.join("newdir/sub")).unwrap();
+    std::fs::write(root.join("newdir/a.py"), "def a():\n    pass\n").unwrap();
+    std::fs::write(root.join("newdir/sub/b.py"), "def b():\n    pass\n").unwrap();
+
+    fn files(v: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+        if v["type"] == "file" {
+            out.push(v.clone());
+        }
+        if let Some(children) = v["children"].as_array() {
+            for c in children {
+                files(c, out);
+            }
+        }
+    }
+    let parse = |out: &str, err: &str| -> Vec<serde_json::Value> {
+        let v: serde_json::Value =
+            serde_json::from_str(out).unwrap_or_else(|e| panic!("{e}: {out}{err}"));
+        let mut fs = Vec::new();
+        files(&v, &mut fs);
+        fs
+    };
+
+    let (out, err) = dirlens(&root, &["--since", "HEAD", "--json"]);
+    let paths: Vec<String> = parse(&out, &err)
+        .iter()
+        .filter_map(|f| f["path"].as_str().map(str::to_string))
+        .collect();
+    for want in ["newdir/a.py", "newdir/sub/b.py"] {
+        assert!(paths.iter().any(|p| p == want), "--since missing {want}: {out}{err}");
+    }
+
+    let (out, err) = dirlens(&root, &["--status", "--json"]);
+    let fs = parse(&out, &err);
+    for want in ["newdir/a.py", "newdir/sub/b.py"] {
+        let f = fs
+            .iter()
+            .find(|f| f["path"] == want)
+            .unwrap_or_else(|| panic!("{want} not listed: {out}{err}"));
+        assert_eq!(f["git_status"], "??", "{want}: {out}{err}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
