@@ -1,7 +1,7 @@
 gitignored/ (2 dirs, 2 files, 3.8 KB, 3 months ago)
 ├── nested/ (1 dir, 1 file, 116 bytes, 3 months ago)
 │   ├── sub/ (0 dirs, 1 file, 28 bytes, 3 months ago)
-│   │   └── other.txt (8 bytes, 3 months ago, ~2 tok, 1 lines)
+│   │   └── [??] other.txt (8 bytes, 3 months ago, ~2 tok, 1 lines)
 │   └── kept.txt (8 bytes, 3 months ago, ~2 tok, 1 lines, "feat: initial import of projec…" (<GITDATE>))
 ├── src/ (0 dirs, 1 file, 44 bytes, 3 months ago)
 │   └── * main.py (25 bytes, 1 hour ago, ~8 tok, 2 lines, "日本語のコミットメッセージで切り詰め動作を確認する" (<GITDATE>), no test, def main)

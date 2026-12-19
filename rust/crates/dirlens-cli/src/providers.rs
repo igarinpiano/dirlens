@@ -343,7 +343,18 @@ impl GitProvider for StdGit {
 
     fn status_output(&self, root: &Path) -> Option<String> {
         let mut cmd = Command::new("git");
-        cmd.args(["-C", &root.to_string_lossy(), "status", "--porcelain", "-z"]);
+        // --untracked-files=all: 既定（normal）だと未追跡ファイルしか無いディレクトリは
+        // "?? newdir/" の 1 行に集約され、中のファイルが --status のマークにも
+        // --since の変更集合にも載らない（新規ディレクトリのファイルが --since から
+        // 丸ごと消える）。ファイル単位で列挙させる。
+        cmd.args([
+            "-C",
+            &root.to_string_lossy(),
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+        ]);
         let (status, out) = run_with_timeout(cmd, GIT_TIMEOUT, None)?;
         if !status.success() {
             return None;

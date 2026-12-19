@@ -44,7 +44,7 @@
               "path": "nested/sub/other.txt",
               "tokens": 2,
               "lines": 1,
-              "git_status": null,
+              "git_status": "??",
               "git": null,
               "todos": [],
               "has_test": null,
